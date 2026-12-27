@@ -460,7 +460,6 @@ local function update()
         probe_result, probe_error = VariableProbe.inspect(omsi, golf_candidate.id)
     else
         golf_probe_id = nil
-        golf_probe_speed = nil
         probe_error = "No Golf 2 candidate in traffic radius."
     end
     if f9_capture_pending then
