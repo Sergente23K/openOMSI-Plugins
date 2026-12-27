@@ -1,8 +1,8 @@
 -- OMSI Realistic AI
--- Version: 1.0.0
--- Traffic analysis plus opt-in experimental longitudinal control for VW Golf 2 AI.
+-- Version: 1.0.1
+-- Read-only traffic analysis and advisory shadow telemetry; no actuator writes.
 
-local VERSION = "1.0.0"
+local VERSION = "1.0.1"
 local Config = require("config")
 local Perception = require("perception")
 local Decision = require("decision_engine")
@@ -10,7 +10,6 @@ local PlayerPerception = require("player_perception")
 local RiskTracker = require("risk_tracker")
 local SpeedAdvisor = require("speed_advisor")
 local VariableProbe = require("variable_probe")
-local AIController = require("ai_controller")
 local ShadowController = require("shadow_controller")
 local Golf2Adapter = require("golf2_adapter")
 local TelemetryRecorder = require("telemetry_recorder")
@@ -29,7 +28,6 @@ local AdaptiveCalibrator = require("adaptive_calibrator")
 local QueueWaveBrain = require("queue_wave_brain")
 local FollowingCalibrator = require("following_calibrator")
 local ManeuverBrain = require("maneuver_brain")
-local ControllerGuard = require("controller_guard")
 
 local DT = Config.update_seconds
 local stats, elapsed = {}, 0
@@ -42,23 +40,13 @@ local panel_initialized = false
 local dashboard_visible = true
 local menu_registered = false
 local golf_probe_id
-local golf_probe_speed
-local write_probe_status = "F9: read-only sample not captured yet."
+local probe_status = "F9: read-only sample not captured yet."
 local last_f9_probe_id
 local f9_capture_pending = false
-local control_test
-local ai_controller = AIController.new(Config.controller)
 local latest_intersection_summary = {vehicles=0,pairs_checked=0,conflicts=0,yielding=0,braking=0,easing=0,native_control_skips=0,external_conflicts=0,player_conflicts=0}
 local latest_strategy_advisory
 local latest_shadow_command
-local controller_status = "DISABLED (F11 arm, F12 hand back)"
-local controller_mismatch_count = 0
 local latest_golf_observation
-local latest_golf_observation_at = -math.huge
-local controller_telemetry_elapsed = 0
-local controller_last_speed
-local controller_samples = {}
-local controller_lead_id
 local telemetry_recorder = TelemetryRecorder.new(Config.telemetry)
 local motion_predictor = MotionPredictor.new(Config.prediction)
 local player_telemetry = PlayerTelemetry.new(Config.player_telemetry)
@@ -183,7 +171,7 @@ local function render_panel(message, player_result, player_error, probe_result, 
         {type="text", text="YOUR VEHICLE  "..fmt(player_speed, "%.0f").." km/h | risk "..player_risk, size=10, weight="bold"},
         {type="text", text=lead_text, size=9},
         {type="text", text=shadow_text, size=9},
-        {type="text", text="Controller: "..controller_status, size=9},
+        {type="text", text="Actuator writes: disabled; native vehicle control is unchanged.", size=9},
         {type="text", text="Dashboard can be hidden from the pause menu; AI analysis keeps running.", size=8}
     }
     if #recent_events > 0 then
@@ -235,267 +223,13 @@ local function capture_f9_sample(sampled_id)
 end
 
 
-local function read_ai_var(id, name)
-    local ok, value = pcall(omsi.other_var, id, name)
-    if ok and type(value) == "number" then return value end
-    return nil
-end
-
-local function write_ai_var(id, name, value)
-    local ok, accepted = pcall(omsi.set_other_var, id, name, value)
-    return ok and accepted == true
-end
-
-local function restore_physical_test(message)
-    if not control_test then return end
-    local id = control_test.id
-    local tw = write_ai_var(id, "Throttle", control_test.throttle_original)
-    local bw = write_ai_var(id, "Brake", control_test.brake_original)
-    local tr = read_ai_var(id, "Throttle")
-    local br = read_ai_var(id, "Brake")
-    local verified = tw and bw and tr ~= nil and br ~= nil
-        and math.abs(tr - control_test.throttle_original) < 0.0001
-        and math.abs(br - control_test.brake_original) < 0.0001
-    write_probe_status = (message or "Physical test ended.") ..
-        (verified and " Restore verified." or " WARNING: restore not verified; check vehicle.")
-    control_test = nil
-end
-
-local function begin_physical_test()
-    write_probe_status = "F10 disabled in v0.5.0: physical writes are not used during validation."
-    omsi.message(write_probe_status, 6)
-end
-
-local function tick_physical_test()
-    if not control_test then return end
-    local t = control_test
-    t.elapsed = t.elapsed + DT
-    local velocity = read_ai_var(t.id, "Velocity")
-    local throttle = read_ai_var(t.id, "Throttle")
-    local brake = read_ai_var(t.id, "Brake")
-    local traffic_speed
-    if omsi.traffic and type(omsi.traffic.get) == "function" then
-        local ok, vehicle = pcall(omsi.traffic.get, t.id)
-        if ok and type(vehicle) == "table" then traffic_speed = tonumber(vehicle.speed) end
-    end
-    if velocity == nil or throttle == nil or brake == nil then
-        restore_physical_test("F10 aborted: telemetry lost.")
-        return
-    end
-    if traffic_speed and math.abs(traffic_speed) > 10 then
-        restore_physical_test("F10 safety stop: vehicle exceeded 10 km/h.")
-        return
-    end
-    if t.phase == "throttle" then
-        table.insert(t.throttle_samples, {v=velocity, throttle=throttle, brake=brake, speed=traffic_speed})
-        if t.elapsed >= 0.8 then
-            if not write_ai_var(t.id, "Throttle", 0)
-                or not write_ai_var(t.id, "Brake", 0.20) then
-                restore_physical_test("F10 aborted: brake phase write rejected.")
-                return
-            end
-            t.phase, t.elapsed = "brake", 0
-            t.velocity_after_throttle = velocity
-            write_probe_status = "F10 BRAKE 0.20 for 0.8 s."
-            return
-        end
-    elseif t.phase == "brake" then
-        table.insert(t.brake_samples, {v=velocity, throttle=throttle, brake=brake, speed=traffic_speed})
-        if t.elapsed >= 0.8 then
-            local a = t.throttle_samples[1]
-            local b = t.throttle_samples[#t.throttle_samples]
-            local d = t.brake_samples[1]
-            local e = t.brake_samples[#t.brake_samples]
-            local summary = string.format(
-                "F10 done. Throttle %.2f->%.2f; Brake %.2f->%.2f; Velocity %.3f->%.3f; traffic speed %s->%s km/h.",
-                a and a.throttle or 0, b and b.throttle or 0,
-                d and d.brake or 0, e and e.brake or 0,
-                t.velocity_start, velocity,
-                fmt(a and a.speed, "%.1f"), fmt(traffic_speed, "%.1f"))
-            restore_physical_test(summary)
-            return
-        end
-    end
-    write_probe_status = string.format("F10 %s %.1f/0.8 s | V %.3f | T %.2f | B %.2f | traffic %s km/h",
-        string.upper(t.phase), t.elapsed, velocity, throttle, brake, fmt(traffic_speed, "%.1f"))
-end
-
-
-local function hand_back_control(reason)
-    local id = ai_controller:disarm()
-    controller_mismatch_count = 0
-    if id and type(omsi.set_other_var) == "function" then
-        pcall(omsi.set_other_var, id, "Throttle", 0)
-        pcall(omsi.set_other_var, id, "Brake", 0)
-    end
-    controller_status = reason or "DISABLED; native AI has control."
-    if id then latest_fleet_plans[id] = nil end
-    controller_last_speed = nil
-    controller_telemetry_elapsed = 0
-end
-
-local function controller_tick()
-    if not ai_controller.active then return end
-    if not latest_golf_observation
-        or latest_golf_observation.vehicle.id ~= ai_controller.vehicle_id
-        or (elapsed - latest_golf_observation_at) > Config.controller.max_observation_age_seconds then
-        hand_back_control("STOPPED: locked Golf telemetry lost; native AI has control.")
-        return
-    end
-    if type(omsi.set_other_var) ~= "function" then
-        hand_back_control("STOPPED: traffic_write API unavailable.")
-        return
-    end
-    local command, err = ai_controller:command(latest_golf_observation,
-        latest_fleet_plans[ai_controller.vehicle_id])
-    if not command then
-        hand_back_control("STOPPED: " .. tostring(err))
-        return
-    end
-    local id = ai_controller.vehicle_id
-    local plan = latest_fleet_plans[id]
-    local guarded, guard_error = ControllerGuard.validate(
-        command, latest_golf_observation, plan, Config.controller_guard)
-    if not guarded then
-        hand_back_control("SAFETY HAND-BACK: controller guard rejected command ("..tostring(guard_error)..").")
-        return
-    end
-    command = guarded
-    local write_ok, first_result, second_result
-    if command.brake > 0 then
-        write_ok, first_result = pcall(omsi.set_other_var, id, "Throttle", 0)
-        if write_ok and first_result == true then
-            write_ok, second_result = pcall(omsi.set_other_var, id, "Brake", command.brake)
-        end
-    else
-        write_ok, first_result = pcall(omsi.set_other_var, id, "Brake", 0)
-        if write_ok and first_result == true then
-            write_ok, second_result = pcall(omsi.set_other_var, id, "Throttle", command.throttle)
-        end
-    end
-    if not write_ok or first_result ~= true or second_result ~= true then
-        hand_back_control("STOPPED: openOMSI rejected a control write.")
-        return
-    end
-
-    local actual_throttle = read_ai_var(id, "Throttle")
-    local actual_brake = read_ai_var(id, "Brake")
-    local throttle_match = actual_throttle ~= nil
-        and math.abs(actual_throttle - command.throttle) <= 0.03
-    local brake_match = actual_brake ~= nil
-        and math.abs(actual_brake - command.brake) <= 0.03
-    if not throttle_match or not brake_match then
-        controller_mismatch_count = controller_mismatch_count + 1
-    else
-        controller_mismatch_count = 0
-    end
-
-    local vehicle = latest_golf_observation.vehicle
-    local lead = latest_golf_observation.lead
-    local observed_speed = tonumber(vehicle.speed) or 0
-    if observed_speed > (Config.controller.max_speed_kmh + Config.controller.overspeed_handback_margin_kmh) then
-        hand_back_control(string.format(
-            "SAFETY HAND-BACK: Golf exceeded %.0f km/h cap (observed %.1f); native AI restored.",
-            Config.controller.max_speed_kmh, observed_speed))
-        omsi.message("Realistic AI safety hand-back: controller could not enforce speed cap.", 7)
-        return
-    end
-    local lead_id = lead and lead.id or nil
-    controller_lead_id = lead_id
-    local feedback = string.format(
-        "Golf #%d | %.1f km/h | target %.1f | cmd T%.2f/B%.2f | read T%s/B%s | lead #%s gap %s m",
-        id, vehicle.speed or 0, command.target_speed, command.throttle, command.brake,
-        fmt(actual_throttle, "%.3f"), fmt(actual_brake, "%.3f"),
-        tostring(lead_id or "none"), fmt(lead and lead.gap, "%.1f"))
-    if controller_mismatch_count >= 3 then
-        hand_back_control("STOPPED: command overwritten/not retained for 3 checks. " .. feedback)
-        return
-    end
-    controller_status = (controller_mismatch_count > 0 and "VERIFYING " or "ACTIVE ") ..
-        feedback .. (controller_mismatch_count > 0 and
-        string.format(" | mismatch %d/3", controller_mismatch_count) or "")
-
-    controller_telemetry_elapsed = controller_telemetry_elapsed + Config.controller.update_seconds
-    if controller_telemetry_elapsed >= Config.controller.telemetry_interval_seconds then
-        controller_telemetry_elapsed = 0
-        local speed = tonumber(vehicle.speed) or 0
-        local acceleration = controller_last_speed and
-            (speed - controller_last_speed) / Config.controller.telemetry_interval_seconds or 0
-        controller_last_speed = speed
-        local sample = {speed=speed, target=command.target_speed,
-            throttle=actual_throttle, brake=actual_brake,
-            raw_velocity=read_ai_var(id, "Velocity"),
-            raw_throttle=read_ai_var(id, "Throttle"),
-            raw_brake=read_ai_var(id, "Brake"),
-            lead_id=lead_id, gap=lead and lead.gap or nil,
-            waiting_for=vehicle.waiting_for, acceleration=acceleration}
-        controller_samples[#controller_samples+1] = sample
-        while #controller_samples > Config.controller.telemetry_max_samples do
-            table.remove(controller_samples, 1)
-        end
-        omsi.log(string.format(
-            "[Realistic AI telemetry] id=%d speed=%.2f target=%.2f throttle=%.3f brake=%.3f gap=%s accel=%.3f waiting_for=%s",
-            id, sample.speed, sample.target, sample.throttle or -1, sample.brake or -1,
-            fmt(sample.gap, "%.2f"), sample.acceleration, tostring(sample.waiting_for or "none")))
-        omsi.log(string.format(
-            "[Realistic AI raw probe] id=%d traffic_speed_kmh=%.3f Velocity_raw=%s Throttle_raw=%s Brake_raw=%s lead_id=%s gap_m=%s",
-            id, sample.speed, fmt(sample.raw_velocity, "%.6f"),
-            fmt(sample.raw_throttle, "%.6f"), fmt(sample.raw_brake, "%.6f"),
-            tostring(sample.lead_id or "none"), fmt(sample.gap, "%.3f")))
-    end
-end
-
-local function arm_ai_controller()
-    if Config.controller.allow_experimental_control ~= true then
-        controller_status = "LOCKED: actuator control disabled pending VW Golf 2 variable/physics validation."
-        omsi.message("F11 blocked: experimental actuator control is locked until the Golf 2 controls are validated.", 7)
-        return
-    end
-    if ai_controller.active then
-        hand_back_control("DISABLED by F11; native AI has control.")
-        omsi.message("Experimental AI controller disabled.", 4)
-        return
-    end
-    if control_test then
-        omsi.message("Finish or cancel F10 diagnostic before arming AI.", 5)
-        return
-    end
-    if not golf_probe_id or not latest_golf_observation then
-        omsi.message("No VW Golf 2 AI target available.", 5)
-        return
-    end
-    if (golf_probe_speed or 999) > 1 then
-        omsi.message("For first test, select a stopped VW Golf 2.", 5)
-        return
-    end
-    if type(omsi.set_other_var) ~= "function" then
-        omsi.message("set_other_var unavailable; check traffic_write permission.", 6)
-        return
-    end
-    local ok, err = ai_controller:arm(golf_probe_id)
-    controller_mismatch_count = 0
-    if not ok then
-        omsi.message(tostring(err), 5)
-        return
-    end
-    controller_mismatch_count = 0
-    controller_telemetry_elapsed = 0
-    controller_last_speed = nil
-    controller_samples = {}
-    controller_status = "ARMED; waiting for first control update."
-    omsi.message("Experimental longitudinal AI armed for Golf #" .. tostring(golf_probe_id), 6)
-    controller_tick()
-end
-
 local function update()
     elapsed = elapsed + DT
-    tick_physical_test()
     reset_stats()
     if not omsi.has_vehicle() then
         current_player_lead_id = nil
         risk_tracker:reset("player")
         speed_advisor:reset("player", 0)
-        if ai_controller.active then hand_back_control("STOPPED: player vehicle unavailable; native AI has control.") end
         render_panel("Enter a vehicle to start traffic analysis.", nil, "player is on foot")
         return
     end
@@ -556,13 +290,11 @@ local function update()
     end
 
     if not omsi.traffic or type(omsi.traffic.list) ~= "function" then
-        if ai_controller.active then hand_back_control("STOPPED: traffic API unavailable; native AI has control.") end
         render_panel("AI traffic.list API unavailable.", player_result, player_error)
         return
     end
     local ok, raw_vehicles = pcall(omsi.traffic.list, Config.traffic_radius_metres)
     if not ok then
-        if ai_controller.active then hand_back_control("STOPPED: traffic API error; native AI has control.") end
         render_panel("AI traffic API error: "..tostring(raw_vehicles), player_result, player_error)
         return
     end
@@ -720,33 +452,16 @@ local function update()
         end
     end
     local probe_result, probe_error
-    if ai_controller.active then
-        -- While armed, never silently switch the probe to a different Golf.
-        golf_candidate = nil
-        for _, vehicle in ipairs(raw_vehicles or {}) do
-            if vehicle.id == ai_controller.vehicle_id then
-                golf_candidate = vehicle
-                break
-            end
-        end
-        if not golf_candidate then
-            hand_back_control("STOPPED: locked Golf #" .. tostring(ai_controller.vehicle_id) ..
-                " is no longer in traffic list; native AI has control.")
-        end
-    end
     if golf_candidate then
         local next_probe_id = golf_candidate.id
         -- Keep the F9 snapshot as a historical read-only sample even when
         -- the nearest Golf candidate changes on subsequent updates.
         golf_probe_id = next_probe_id
-        golf_probe_speed = tonumber(golf_candidate.speed)
         probe_result, probe_error = VariableProbe.inspect(omsi, golf_candidate.id)
     else
         golf_probe_id = nil
         golf_probe_speed = nil
-        if not ai_controller.active then
-            probe_error = "No Golf 2 candidate in traffic radius."
-        end
+        probe_error = "No Golf 2 candidate in traffic radius."
     end
     if f9_capture_pending then
         f9_capture_pending = false
@@ -756,13 +471,9 @@ local function update()
         for _, observation in ipairs(observations) do
             if observation.vehicle.id == golf_candidate.id then
                 latest_golf_observation = observation
-                latest_golf_observation_at = elapsed
                 break
             end
         end
-    elseif ai_controller.active then
-        hand_back_control("STOPPED: Golf 2 left perception range; native AI has control.")
-    end
     local current_golf_sample
     if golf_candidate and probe_result then
         local raw = {}
@@ -881,8 +592,6 @@ local function toggle_dashboard()
 end
 
 local function cleanup()
-    if ai_controller.active then hand_back_control("PLUGIN STOPPED: native AI hand-back requested.") end
-    restore_physical_test("Plugin stopped during F10 test.")
     if omsi.ui then
         if type(omsi.ui.remove_menu_item) == "function" then
             omsi.ui.remove_menu_item("realistic_ai_dashboard")
@@ -913,16 +622,12 @@ end
 reset_stats()
 update()
 omsi.every(DT, update)
-omsi.every(Config.controller.update_seconds, controller_tick)
 omsi.on("vehicle", update)
 omsi.on("key", function(key, down)
     if key == "F9" and down then
         f9_capture_pending = true
         omsi.message("F9 read-only sample queued; capturing current Golf on next update.", 4)
     end
-    if key == "F10" and down then begin_physical_test() end
-    if key == "F11" and down then arm_ai_controller() end
-    if key == "F12" and down then hand_back_control("EMERGENCY HAND-BACK (F12); native AI has control.") end
 end)
 omsi.on("stop", cleanup)
-omsi.log("[Realistic AI] v"..VERSION.." loaded; player vehicle excluded from control; fleet behaviour planner advisory-only; actuator controller locked; Golf 2 shadow mode is read-only.")
+omsi.log("[Realistic AI] v"..VERSION.." loaded; analysis and shadow telemetry are read-only; no actuator writes are available.")

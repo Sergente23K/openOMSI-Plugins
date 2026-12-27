@@ -178,17 +178,7 @@ return {
         urgent_advisory_ttc_seconds = 2.5
     },
 
-    controller_guard = {
-        maximum_throttle = 0.35,
-        maximum_brake = 0.65,
-        mutual_exclusion_epsilon = 0.001,
-        hard_stop_target_tolerance_kmh = 0.05
-    },
-
     controller = {
-        enabled_by_default = false,
-        allow_experimental_control = false, -- keep actuator writes locked until Golf 2 variables are validated
-        update_seconds = 0.2,
         max_speed_kmh = 20,
         overspeed_handback_margin_kmh = 1.5,
         lead_hold_seconds = 0.4,
@@ -201,9 +191,6 @@ return {
         brake_gain = 0.04,
         max_throttle = 0.20,
         max_brake = 0.25,
-        telemetry_interval_seconds = 1.0,
-        telemetry_max_samples = 30,
-        max_observation_age_seconds = 1.0,
         max_speed_without_lead_kmh = 15,
         emergency_gap_metres = 2.5
     },
