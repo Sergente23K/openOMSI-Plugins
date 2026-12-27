@@ -15,8 +15,14 @@
         "realism"
       ],
       "homepage": "https://github.com/Sergente23K/OMSI-Realistic-AI",
+      "min_game": "0.3.64",
       "bytes": 144508,
       "files": [
+        {
+          "path": "README.md",
+          "size": 2980,
+          "sha256": "321bcd5fb97da0b69b21134f52556f4e35088b87cc9e19f4629d5dfdffcfbeab"
+        },
         {
           "path": "adaptive_calibrator.lua",
           "size": 2839,
@@ -118,11 +124,6 @@
           "sha256": "a60e9990ec3c73b5e12dbb390ef8c39c799a8cb917e24c48a246d2a007cc311a"
         },
         {
-          "path": "README.md",
-          "size": 2980,
-          "sha256": "321bcd5fb97da0b69b21134f52556f4e35088b87cc9e19f4629d5dfdffcfbeab"
-        },
-        {
           "path": "right_of_way.lua",
           "size": 2207,
           "sha256": "a19841371ccc5ed4c4553b57bf323b96d539d26d4cfe2d3746f598a9e8f56b61"
@@ -177,8 +178,7 @@
           "size": 1115,
           "sha256": "3afaf20996cdbe616e97803bbb86e1f82f0f801029570e6bbbc1c8184d8aabb5"
         }
-      ],
-      "min_game": "0.3.64"
+      ]
     }
   ]
 }
